@@ -192,7 +192,20 @@ class TasksAppPlugin:
         """
         for task in self.store.list():
             if task.get("name") == name:
-                return dict(task)
+                out = dict(task)
+                # The store keeps notify_exit_codes as a comma string, but the
+                # manifest seeds it as a list of ints and core's reconcile
+                # compares fingerprints, so a string "1" never matches the
+                # seeded [1] and the field is skipped as user-edited. Report
+                # the list shape so an unedited row still reconciles.
+                raw = out.get("notify_exit_codes")
+                if isinstance(raw, str) and raw.strip():
+                    parts = [p.strip() for p in raw.split(",") if p.strip()]
+                    try:
+                        out["notify_exit_codes"] = [int(p) for p in parts]
+                    except ValueError:
+                        pass
+                return out
         return None
 
     def update_contributed_task(self, name: str, changes: dict) -> bool:
@@ -209,7 +222,11 @@ class TasksAppPlugin:
         if target is None:
             log.warning("aw-app-tasks: cannot reconcile unknown task %r", name)
             return False
-        self.store.update(target["id"], dict(changes))
+        changes = dict(changes)
+        codes = changes.get("notify_exit_codes")
+        if isinstance(codes, (list, tuple)):
+            changes["notify_exit_codes"] = ",".join(str(c) for c in codes)
+        self.store.update(target["id"], changes)
         log.info("aw-app-tasks: reconciled task %r (%s)", name, ", ".join(sorted(changes)))
         return True
 

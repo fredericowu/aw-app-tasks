@@ -125,3 +125,41 @@ def test_notify_exit_codes_list_is_flattened_to_a_comma_string(plugin):
 def test_a_nameless_declaration_is_refused(plugin):
     assert plugin.register_contributed_task("x", {"type": "agentic_output"}) is False
     assert plugin.store.created == []
+
+
+class UpdatingStore(FakeStore):
+    def __init__(self, existing=None):
+        super().__init__(existing)
+        self.updates: list[tuple] = []
+
+    def update(self, task_id, changes):
+        self.updates.append((task_id, changes))
+
+
+def _row(codes):
+    return {"id": "t1", "name": "KB fs-sync — tick", "notify_exit_codes": codes}
+
+
+def test_read_contributed_task_reports_codes_as_int_list():
+    """Core reconcile fingerprints the live value against the seeded [1]; the
+    store's string "1" never matched, so notify_exit_codes was never updated."""
+    p = TasksAppPlugin()
+    p.store = UpdatingStore([_row("1"), ])
+    assert p.read_contributed_task("KB fs-sync — tick")["notify_exit_codes"] == [1]
+    p.store = UpdatingStore([_row("1, 75")])
+    assert p.read_contributed_task("KB fs-sync — tick")["notify_exit_codes"] == [1, 75]
+
+
+def test_read_contributed_task_leaves_unparseable_or_empty_codes():
+    p = TasksAppPlugin()
+    p.store = UpdatingStore([_row("abc")])
+    assert p.read_contributed_task("KB fs-sync — tick")["notify_exit_codes"] == "abc"
+    p.store = UpdatingStore([_row(None)])
+    assert p.read_contributed_task("KB fs-sync — tick")["notify_exit_codes"] is None
+
+
+def test_update_contributed_task_joins_list_to_stored_string():
+    p = TasksAppPlugin()
+    p.store = UpdatingStore([_row("1")])
+    assert p.update_contributed_task("KB fs-sync — tick", {"notify_exit_codes": [1, 75]})
+    assert p.store.updates == [("t1", {"notify_exit_codes": "1,75"})]
