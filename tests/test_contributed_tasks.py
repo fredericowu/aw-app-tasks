@@ -125,3 +125,58 @@ def test_notify_exit_codes_list_is_flattened_to_a_comma_string(plugin):
 def test_a_nameless_declaration_is_refused(plugin):
     assert plugin.register_contributed_task("x", {"type": "agentic_output"}) is False
     assert plugin.store.created == []
+
+
+class UpdatingStore(FakeStore):
+    def __init__(self, existing=None):
+        super().__init__(existing)
+        self.updates: list[tuple] = []
+
+    def update(self, task_id, changes):
+        self.updates.append((task_id, changes))
+
+
+def _fp(value):
+    """core's seeded_state.fingerprint, reproduced so the test pins the compare."""
+    import hashlib
+    import json
+    blob = json.dumps(value, sort_keys=True, default=str, ensure_ascii=False)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
+
+
+NAME = "KB fs-sync — tick"
+
+
+def _reconcile_view(seeded, stored):
+    """What core sees: register_contributed_task(spec) then read_contributed_task."""
+    p = TasksAppPlugin()
+    p.store = UpdatingStore([{"id": "t1", "name": NAME, "notify_exit_codes": stored}])
+    p.register_contributed_task("app", {"name": NAME, "notify_exit_codes": seeded})
+    return p, p.read_contributed_task(NAME)["notify_exit_codes"]
+
+
+@pytest.mark.parametrize("seeded,stored", [([1], "1"), ([1, 75], "1,75"), ([], "")])
+def test_list_seeded_task_reads_back_with_the_seeded_fingerprint(seeded, stored):
+    """The bug: stored string "1" never matched the seeded [1] baseline, so core
+    skipped notify_exit_codes as hand-edited. Includes the empty list."""
+    _, live = _reconcile_view(seeded, stored)
+    assert live == seeded and _fp(live) == _fp(seeded)
+
+
+def test_string_seeded_task_is_reported_as_stored():
+    """Crispal seeds the string "1"; reporting [1] would break its reconcile."""
+    _, live = _reconcile_view("1", "1")
+    assert live == "1" and _fp(live) == _fp("1")
+
+
+def test_unparseable_stored_codes_are_left_alone():
+    _, live = _reconcile_view([1], "abc")
+    assert live == "abc"
+
+
+def test_update_contributed_task_joins_list_to_stored_string():
+    p, _ = _reconcile_view([1], "1")
+    assert p.update_contributed_task(NAME, {"notify_exit_codes": [1, 75]})
+    assert p.store.updates == [("t1", {"notify_exit_codes": "1,75"})]
+    assert p.update_contributed_task(NAME, {"notify_exit_codes": []})
+    assert p.store.updates[-1] == ("t1", {"notify_exit_codes": ""})

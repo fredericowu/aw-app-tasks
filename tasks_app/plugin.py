@@ -51,6 +51,9 @@ def _scheduler_interval_s(ctx) -> float:
 
 
 class TasksAppPlugin:
+    def __init__(self) -> None:
+        self._notify_shape: dict[str, bool] = {}  # task name -> seeded as a list
+
     async def activate(self, ctx) -> None:
         self.ctx = ctx
         self.store = TaskStore(ctx)
@@ -139,6 +142,13 @@ class TasksAppPlugin:
         name = str(spec.get("name") or "").strip()
         if not name:
             return False
+        # Remember which shape the manifest declares notify_exit_codes in. Core
+        # reconcile fingerprints the live value against what it seeded, and
+        # the store keeps a string either way, so a list-seeded task and a
+        # string-seeded one (e.g. Crispal's "1") can only be told apart here.
+        # Core calls this immediately before read_contributed_task, every boot.
+        if "notify_exit_codes" in spec:
+            self._notify_shape[name] = isinstance(spec["notify_exit_codes"], (list, tuple))
         if any(t.get("name") == name for t in self.store.list()):
             log.info("aw-app-tasks: task %r already exists — leaving it untouched", name)
             return False
@@ -192,7 +202,19 @@ class TasksAppPlugin:
         """
         for task in self.store.list():
             if task.get("name") == name:
-                return dict(task)
+                out = dict(task)
+                # The store keeps notify_exit_codes as a comma string. Report
+                # the list shape only for a task the manifest seeds as a list,
+                # so core's fingerprint compare matches it; a string-seeded
+                # task is left as stored.
+                raw = out.get("notify_exit_codes")
+                if self._notify_shape.get(name) and isinstance(raw, str):
+                    parts = [p.strip() for p in raw.split(",") if p.strip()]
+                    try:
+                        out["notify_exit_codes"] = [int(p) for p in parts]
+                    except ValueError:
+                        pass
+                return out
         return None
 
     def update_contributed_task(self, name: str, changes: dict) -> bool:
@@ -209,7 +231,11 @@ class TasksAppPlugin:
         if target is None:
             log.warning("aw-app-tasks: cannot reconcile unknown task %r", name)
             return False
-        self.store.update(target["id"], dict(changes))
+        changes = dict(changes)
+        codes = changes.get("notify_exit_codes")
+        if isinstance(codes, (list, tuple)):
+            changes["notify_exit_codes"] = ",".join(str(c) for c in codes)
+        self.store.update(target["id"], changes)
         log.info("aw-app-tasks: reconciled task %r (%s)", name, ", ".join(sorted(changes)))
         return True
 
