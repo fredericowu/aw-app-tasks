@@ -63,3 +63,52 @@ def test_latches_after_consecutive_failures():
     assert store.notified_codes == [1]
     run = _fire(mgr, task, [])  # debounced: run_agent must not be called
     assert run["notified"] is False and "debounced" in run["output"]
+
+
+RUNNING = {"run_id": "run-slow", "text": "run ended with status='running'", "is_error": True,
+           "status": "running", "session_id": None}
+
+
+def test_still_running_agent_counts_as_dispatched_and_latches():
+    task = make_task()
+    mgr, store = make_manager(task)
+    _fire(mgr, task, [dict(RUNNING)])
+    assert store.notified_codes == [1]  # latched: no second paid run
+
+
+def test_failure_streak_resets_on_recovery():
+    task = make_task()
+    mgr, store = make_manager(task)
+    for _ in range(2):
+        _fire(mgr, task, [dict(BAD)])
+    _fire(mgr, task, [], exit_code=0)  # recovered
+    _fire(mgr, task, [dict(BAD)])
+    assert task["last_notified_exit_code"] is None  # not latched after 1 failure
+
+
+def test_failure_streak_resets_when_exit_code_changes():
+    task = make_task(notify_exit_codes="1,2")
+    mgr, store = make_manager(task)
+    for _ in range(2):
+        _fire(mgr, task, [dict(BAD)], exit_code=1)
+    _fire(mgr, task, [dict(BAD)], exit_code=2)
+    assert task["last_notified_exit_code"] is None
+
+
+def test_failed_dispatch_for_new_code_clears_the_old_latch():
+    task = make_task(notify_exit_codes="1,2")
+    mgr, store = make_manager(task)
+    _fire(mgr, task, [dict(GOOD)], exit_code=1)
+    assert task["last_notified_exit_code"] == 1
+    _fire(mgr, task, [dict(BAD)], exit_code=2)
+    assert task["last_notified_exit_code"] is None
+    run = _fire(mgr, task, [dict(GOOD)], exit_code=1)
+    assert run["notified"] is True  # not debounced by the stale latch
+
+
+def test_explicit_platform_error_is_preferred_in_run_error():
+    task = make_task()
+    mgr, _ = make_manager(task)
+    res = {**BAD, "text": "", "error": "spawn_error"}
+    run = _fire(mgr, task, [res])
+    assert "spawn_error" in run["error"]

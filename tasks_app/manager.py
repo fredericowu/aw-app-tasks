@@ -59,6 +59,8 @@ def _now() -> float:
 
 #: Consecutive failed agent dispatches before the notify debounce latches anyway.
 MAX_DISPATCH_FAILURES = 3
+#: Run statuses meaning "started, not finished" (wait timed out).
+_ACTIVE_RUN_STATUSES = ("queued", "pending", "running", "started", "in_progress")
 
 
 class TaskManager:
@@ -77,7 +79,7 @@ class TaskManager:
         # only set for a run that actually started, or after this many
         # failures in a row (so a permanently broken dispatch still stops
         # paying/retrying instead of looping forever).
-        self._dispatch_failures: dict[str, int] = {}
+        self._dispatch_failures: dict[str, tuple[int, int]] = {}  # task -> (exit_code, streak)
         # Strong refs to the detached run bodies started by start_task.
         self._background: set[asyncio.Task] = set()
 
@@ -314,6 +316,7 @@ class TaskManager:
             # notable is treated as a fresh occurrence, not a continuation.
             if last_notified_exit_code is not None:
                 self.store.set_last_notified_exit_code(task["id"], None)
+            self._dispatch_failures.pop(task["id"], None)  # recovered: streak over
             run["status"] = "ok"
             run["output"] = f"exit={exit_code} — no notable difference, agent not invoked"
             return
@@ -338,6 +341,11 @@ class TaskManager:
             f"{agentic_output.truncate(output)}"
         ).strip()
 
+        if last_notified_exit_code is not None:
+            # A different notable code than the last latched one: that latch
+            # no longer describes the current condition, whatever this
+            # dispatch's outcome (else a failed dispatch leaves it stale).
+            self.store.set_last_notified_exit_code(task["id"], None)
         dispatched = await self._dispatch_agent(task, run, prompt=combined_prompt)
         if dispatched:
             # The agent was actually invoked (and paid for) for this exit code —
@@ -348,8 +356,9 @@ class TaskManager:
             # The agent never ran (spawn_error, auth, config). Latching now
             # would silence the alert for a triage nobody did; retry on the
             # next tick and latch only after repeated failures.
-            fails = self._dispatch_failures.get(task["id"], 0) + 1
-            self._dispatch_failures[task["id"]] = fails
+            prev_code, prev_n = self._dispatch_failures.get(task["id"], (exit_code, 0))
+            fails = (prev_n if prev_code == exit_code else 0) + 1
+            self._dispatch_failures[task["id"]] = (exit_code, fails)
             if fails >= MAX_DISPATCH_FAILURES:
                 self._dispatch_failures.pop(task["id"], None)
                 self.store.set_last_notified_exit_code(task["id"], exit_code)
@@ -449,7 +458,7 @@ class TaskManager:
             run["status"] = "error"
             run["error"] = (
                 f"agent run {result.get('run_id') or '?'} failed: "
-                f"{result.get('text') or 'agents-platform run failed (no message)'}"
+                f"{result.get('error') or result.get('text') or 'agents-platform run failed (no message)'}"
             )
         else:
             run["status"] = "ok"
@@ -459,7 +468,9 @@ class TaskManager:
                 self.store.set_ap_session_id(task["id"], result["session_id"])
             except Exception:
                 logger.warning("Task %s: could not persist ap_session_id", task["id"])
-        return run["status"] == "ok"
+        # The wait timed out on a run that is still going: it WAS dispatched
+        # (and may still act) — a second paid run for it would duplicate it.
+        return run["status"] == "ok" or result.get("status") in _ACTIVE_RUN_STATUSES
 
     # ------------------------------------------------------------------
     # notifications
