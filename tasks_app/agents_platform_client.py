@@ -109,5 +109,6 @@ async def run_agent(
         "text": text if text is not None else (run.get("error") or f"run ended with status={status!r}"),
         "session_id": run.get("session_id"),
         "is_error": is_error,
+        "status": status,
         "error": run.get("error"),
     }
